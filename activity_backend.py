@@ -1,74 +1,192 @@
-def get_session_settings():
-    """Ask for duration in hours or minutes, then validate the part count."""
-    while True:
-        unit = input("Enter duration unit: hours (h) or minutes (m): ").strip().lower()
 
-        if unit not in ("h", "m"):
-            print("Please enter h for hours or m for minutes.")
-            continue
+import mysql.connector
+from datetime import datetime, timedelta
 
-        try:
-            amount = Decimal(input(f"Enter duration in {unit}: ").strip())
 
-            if amount <= 0:
-                print("Duration must be greater than zero.")
-                continue
+# ==================================================
+# DATABASE CONFIGURATION
+# ==================================================
 
-            if unit == "h":
-                total_minutes = amount * 60
-            else:
-                total_minutes = amount
+DB_CONFIG = {
+    "host": "localhost",
+    "user": "root",
+    "password": "root",  # Change to your MySQL password
+    "database": "activity_tracker"
+}
 
-            # Version 1 uses whole-minute durations.
-            if total_minutes != total_minutes.to_integral_value():
-                print("Please enter a duration that results in whole minutes.")
-                continue
 
-            total_minutes = int(total_minutes)
-            part_count = int(input("How many parts should the session have? "))
+# ==================================================
+# DATABASE CONNECTION
+# ==================================================
 
-            if part_count <= 0:
-                print("The number of parts must be greater than zero.")
-                continue
+def connect_to_database():
 
-            if total_minutes % part_count != 0:
-                print(
-                    "The duration must divide evenly into whole-minute parts. "
-                    "Please choose another duration or part count."
-                )
-                continue
+    server = mysql.connector.connect(
+        host=DB_CONFIG["host"],
+        user=DB_CONFIG["user"],
+        password=DB_CONFIG["password"]
+    )
 
-            return total_minutes, part_count
+    cursor = server.cursor()
 
-        except (ValueError, InvalidOperation):
-            print("Please enter valid numbers.")
+    cursor.execute(
+        f"CREATE DATABASE IF NOT EXISTS `{DB_CONFIG['database']}`"
+    )
 
-def create_session(connection, start_time, duration_minutes, part_count):
-    """Save the new session and return its ID."""
-    planned_end_time = start_time + timedelta(minutes=duration_minutes)
+    cursor.close()
+    server.close()
+
+    return mysql.connector.connect(**DB_CONFIG)
+
+
+# ==================================================
+# CREATE TABLES AND MIGRATIONS
+# ==================================================
+
+def create_tables(connection):
 
     cursor = connection.cursor()
-    cursor.execute(
-        """
-        INSERT INTO sessions
-            (start_time, planned_end_time, duration_minutes, part_count, status)
-        VALUES (%s, %s, %s, %s, %s)
-        """,
-        (
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS sessions (
+            session_id INT AUTO_INCREMENT PRIMARY KEY,
+            session_name VARCHAR(255) NULL,
+            start_time DATETIME NOT NULL,
+            planned_end_time DATETIME NOT NULL,
+            duration_minutes INT NOT NULL,
+            part_count INT NOT NULL,
+            status VARCHAR(30) NOT NULL,
+            end_time DATETIME NULL,
+            is_deleted TINYINT(1) NOT NULL DEFAULT 0,
+            deleted_at DATETIME NULL
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS session_parts (
+            part_id INT AUTO_INCREMENT PRIMARY KEY,
+            session_id INT NOT NULL,
+            part_number INT NOT NULL,
+            activity_name VARCHAR(255) NULL,
+            planned_start DATETIME NOT NULL,
+            planned_end DATETIME NOT NULL,
+            notes TEXT,
+            status VARCHAR(30) NOT NULL,
+            saved_at DATETIME NOT NULL,
+            is_deleted TINYINT(1) NOT NULL DEFAULT 0,
+            deleted_at DATETIME NULL,
+
+            UNIQUE (session_id, part_number),
+
+            FOREIGN KEY (session_id)
+                REFERENCES sessions(session_id)
+        )
+    """)
+
+    connection.commit()
+
+    # Migrate existing sessions table
+    cursor.execute("SHOW COLUMNS FROM sessions LIKE 'session_name'")
+
+    if cursor.fetchone() is None:
+        cursor.execute("""
+            ALTER TABLE sessions
+            ADD COLUMN session_name VARCHAR(255) NULL
+        """)
+
+    cursor.execute("SHOW COLUMNS FROM sessions LIKE 'is_deleted'")
+
+    if cursor.fetchone() is None:
+        cursor.execute("""
+            ALTER TABLE sessions
+            ADD COLUMN is_deleted TINYINT(1) NOT NULL DEFAULT 0
+        """)
+
+    cursor.execute("SHOW COLUMNS FROM sessions LIKE 'deleted_at'")
+
+    if cursor.fetchone() is None:
+        cursor.execute("""
+            ALTER TABLE sessions
+            ADD COLUMN deleted_at DATETIME NULL
+        """)
+
+    # Migrate existing session_parts table
+    cursor.execute("SHOW COLUMNS FROM session_parts LIKE 'activity_name'")
+
+    if cursor.fetchone() is None:
+        cursor.execute("""
+            ALTER TABLE session_parts
+            ADD COLUMN activity_name VARCHAR(255) NULL
+        """)
+
+    cursor.execute("SHOW COLUMNS FROM session_parts LIKE 'is_deleted'")
+
+    if cursor.fetchone() is None:
+        cursor.execute("""
+            ALTER TABLE session_parts
+            ADD COLUMN is_deleted TINYINT(1) NOT NULL DEFAULT 0
+        """)
+
+    cursor.execute("SHOW COLUMNS FROM session_parts LIKE 'deleted_at'")
+
+    if cursor.fetchone() is None:
+        cursor.execute("""
+            ALTER TABLE session_parts
+            ADD COLUMN deleted_at DATETIME NULL
+        """)
+
+    connection.commit()
+    cursor.close()
+
+
+# ==================================================
+# CREATE SESSION
+# ==================================================
+
+def create_session(
+    connection,
+    start_time,
+    duration_minutes,
+    part_count,
+    session_name=None
+):
+
+    planned_end_time = start_time + timedelta(
+        minutes=duration_minutes
+    )
+
+    cursor = connection.cursor()
+
+    cursor.execute("""
+        INSERT INTO sessions (
+            session_name,
             start_time,
             planned_end_time,
             duration_minutes,
             part_count,
-            "active",
-        ),
-    )
+            status
+        )
+        VALUES (%s, %s, %s, %s, %s, %s)
+    """, (
+        session_name or None,
+        start_time,
+        planned_end_time,
+        duration_minutes,
+        part_count,
+        "active"
+    ))
 
     session_id = cursor.lastrowid
+
     connection.commit()
     cursor.close()
 
     return session_id, planned_end_time
 
+
+# ==================================================
+# SAVE ACTIVITY / PART
+# ==================================================
 
 def save_part(
     connection,
@@ -78,157 +196,365 @@ def save_part(
     planned_end,
     notes,
     status,
+    activity_name=None
 ):
-    """Save one part's notes and status to MySQL."""
+
     cursor = connection.cursor()
-    cursor.execute(
-        """
-        INSERT INTO session_parts
-            (session_id, part_number, planned_start, planned_end,
-             notes, status, saved_at)
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
-        """,
-        (
+
+    cursor.execute("""
+        INSERT INTO session_parts (
             session_id,
             part_number,
+            activity_name,
             planned_start,
             planned_end,
             notes,
             status,
-            datetime.now(),
-        ),
-    )
+            saved_at
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+    """, (
+        session_id,
+        part_number,
+        activity_name or None,
+        planned_start,
+        planned_end,
+        notes,
+        status,
+        datetime.now()
+    ))
+
     connection.commit()
     cursor.close()
 
+
+# ==================================================
+# FINISH SESSION
+# ==================================================
 
 def finish_session(connection, session_id, status):
-    """Update the session when it finishes or is interrupted."""
+
     cursor = connection.cursor()
-    cursor.execute(
-        """
+
+    cursor.execute("""
         UPDATE sessions
-        SET status = %s, end_time = %s
+        SET status = %s,
+            end_time = %s
         WHERE session_id = %s
-        """,
-        (status, datetime.now(), session_id),
-    )
+          AND is_deleted = 0
+    """, (
+        status,
+        datetime.now(),
+        session_id
+    ))
+
     connection.commit()
     cursor.close()
 
 
-def wait_until(deadline):
-    """Wait until a planned interval boundary."""
-    seconds_left = deadline - time.monotonic()
-    if seconds_left > 0:
-        time.sleep(seconds_left)
+# ==================================================
+# GET SESSION HISTORY
+# ==================================================
 
+def get_session_history(connection, include_deleted=False):
 
-def run_session():
-    # The start time is recorded as soon as this program starts.
-    session_start = datetime.now()
-    program_start_clock = time.monotonic()
+    cursor = connection.cursor(dictionary=True)
 
-    connection = None
-    session_id = None
-    current_part = None
+    if include_deleted:
 
-    try:
-        connection = connect_to_database()
-        create_tables(connection)
+        cursor.execute("""
+            SELECT *
+            FROM sessions
+            ORDER BY session_id DESC
+        """)
 
-        duration_minutes, part_count = get_session_settings()
-        minutes_per_part = duration_minutes // part_count
+    else:
 
-        session_id, planned_end = create_session(
-            connection,
-            session_start,
-            duration_minutes,
-            part_count,
+        cursor.execute("""
+            SELECT *
+            FROM sessions
+            WHERE is_deleted = 0
+            ORDER BY session_id DESC
+        """)
+
+    sessions = cursor.fetchall()
+
+    if include_deleted:
+
+        cursor.execute("""
+            SELECT *
+            FROM session_parts
+            ORDER BY session_id DESC, part_number ASC
+        """)
+
+    else:
+
+        cursor.execute("""
+            SELECT p.*
+            FROM session_parts p
+            INNER JOIN sessions s
+                ON p.session_id = s.session_id
+            WHERE p.is_deleted = 0
+              AND s.is_deleted = 0
+            ORDER BY p.session_id DESC, p.part_number ASC
+        """)
+
+    parts = cursor.fetchall()
+
+    cursor.close()
+
+    parts_by_session = {}
+
+    for part in parts:
+
+        session_id = part["session_id"]
+
+        if session_id not in parts_by_session:
+            parts_by_session[session_id] = []
+
+        parts_by_session[session_id].append(part)
+
+    for session in sessions:
+
+        session["parts"] = parts_by_session.get(
+            session["session_id"],
+            []
         )
 
-        print(f"\nSession started: {session_start:%H:%M:%S}")
-        print(f"Planned session end: {planned_end:%H:%M:%S}")
-        print(f"Each part is {minutes_per_part} minutes.")
-        print("Press Ctrl+C to stop the session early.\n")
+    return sessions
 
-        for part_number in range(1, part_count + 1):
-            current_part = part_number
 
-            part_start = session_start + timedelta(
-                minutes=(part_number - 1) * minutes_per_part
-            )
-            part_end = session_start + timedelta(
-                minutes=part_number * minutes_per_part
-            )
+# ==================================================
+# UPDATE SESSION NAME
+# ==================================================
 
-            # Use a monotonic clock for waiting, so clock changes do not
-            # affect the interval timer.
-            part_end_offset = part_number * minutes_per_part * 60
-            deadline = program_start_clock + part_end_offset
+def update_session_name(connection, session_id, session_name):
 
-            print(
-                f"Part {part_number}/{part_count}: "
-                f"{part_start:%H:%M} to {part_end:%H:%M}"
-            )
+    cursor = connection.cursor()
 
-            wait_until(deadline)
+    cursor.execute("""
+        UPDATE sessions
+        SET session_name = %s
+        WHERE session_id = %s
+          AND is_deleted = 0
+    """, (
+        session_name.strip() or None,
+        session_id
+    ))
 
-            notes = input(
-                f"Part {part_number} ended. Enter your notes, then press Enter: "
-            ).strip()
+    connection.commit()
+    cursor.close()
 
-            if not notes:
-                notes = "No notes entered."
 
-            save_part(
-                connection,
-                session_id,
-                part_number,
-                part_start,
-                part_end,
-                notes,
-                "completed",
-            )
+# ==================================================
+# UPDATE ACTIVITY NAME
+# ==================================================
 
-            print("Saved this part to MySQL.\n")
-            current_part = None
+def update_activity_name(connection, part_id, activity_name):
 
-        finish_session(connection, session_id, "completed")
-        print("Session completed and saved to MySQL.")
+    cursor = connection.cursor()
 
-    except KeyboardInterrupt:
-        print("\nSession stopped early.")
+    cursor.execute("""
+        UPDATE session_parts
+        SET activity_name = %s
+        WHERE part_id = %s
+          AND is_deleted = 0
+    """, (
+        activity_name.strip() or None,
+        part_id
+    ))
 
-        if connection is not None and session_id is not None:
-            if current_part is not None:
-                part_start = session_start + timedelta(
-                    minutes=(current_part - 1) * minutes_per_part
-                )
-                part_end = session_start + timedelta(
-                    minutes=current_part * minutes_per_part
-                )
+    connection.commit()
+    cursor.close()
 
-                save_part(
-                    connection,
-                    session_id,
-                    current_part,
-                    part_start,
-                    part_end,
-                    "Session stopped before this part was completed.",
-                    "interrupted",
-                )
 
-            finish_session(connection, session_id, "stopped_early")
-            print("Session status saved to MySQL.")
+# ==================================================
+# UPDATE ACTIVITY NOTES
+# ==================================================
 
-    except mysql.connector.Error as error:
-        print(f"MySQL error: {error}")
+def update_activity_notes(connection, part_id, notes):
+
+    cursor = connection.cursor()
+
+    cursor.execute("""
+        UPDATE session_parts
+        SET notes = %s,
+            saved_at = %s
+        WHERE part_id = %s
+          AND is_deleted = 0
+    """, (
+        notes,
+        datetime.now(),
+        part_id
+    ))
+
+    connection.commit()
+    cursor.close()
+
+
+# ==================================================
+# SOFT DELETE SESSION
+# ==================================================
+
+def delete_session(connection, session_id):
+
+    cursor = connection.cursor()
+
+    try:
+
+        connection.start_transaction()
+
+        now = datetime.now()
+
+        # Mark session as deleted
+        cursor.execute("""
+            UPDATE sessions
+            SET is_deleted = 1,
+                deleted_at = %s
+            WHERE session_id = %s
+              AND is_deleted = 0
+        """, (
+            now,
+            session_id
+        ))
+
+        # Mark all its activities as deleted
+        cursor.execute("""
+            UPDATE session_parts
+            SET is_deleted = 1,
+                deleted_at = %s
+            WHERE session_id = %s
+              AND is_deleted = 0
+        """, (
+            now,
+            session_id
+        ))
+
+        connection.commit()
+
+    except Exception:
+
+        connection.rollback()
+        raise
 
     finally:
-        if connection is not None and connection.is_connected():
-            connection.close()
 
+        cursor.close()
+
+
+# ==================================================
+# SOFT DELETE INDIVIDUAL ACTIVITY
+# ==================================================
+
+def delete_activity(connection, part_id):
+
+    cursor = connection.cursor()
+
+    cursor.execute("""
+        UPDATE session_parts
+        SET is_deleted = 1,
+            deleted_at = %s
+        WHERE part_id = %s
+          AND is_deleted = 0
+          AND session_id IN (
+              SELECT session_id
+              FROM sessions
+              WHERE is_deleted = 0
+          )
+    """, (
+        datetime.now(),
+        part_id
+    ))
+
+    connection.commit()
+    cursor.close()
+
+
+# ==================================================
+# RESTORE SESSION
+# ==================================================
+
+def restore_session(connection, session_id):
+
+    cursor = connection.cursor()
+
+    try:
+
+        connection.start_transaction()
+
+        # Restore session
+        cursor.execute("""
+            UPDATE sessions
+            SET is_deleted = 0,
+                deleted_at = NULL
+            WHERE session_id = %s
+        """, (session_id,))
+
+        # Restore activities deleted along with this session
+        cursor.execute("""
+            UPDATE session_parts
+            SET is_deleted = 0,
+                deleted_at = NULL
+            WHERE session_id = %s
+        """, (session_id,))
+
+        connection.commit()
+
+    except Exception:
+
+        connection.rollback()
+        raise
+
+    finally:
+
+        cursor.close()
+
+
+# ==================================================
+# RESTORE INDIVIDUAL ACTIVITY
+# ==================================================
+
+def restore_activity(connection, part_id):
+
+    cursor = connection.cursor()
+
+    cursor.execute("""
+        UPDATE session_parts p
+        INNER JOIN sessions s
+            ON p.session_id = s.session_id
+        SET p.is_deleted = 0,
+            p.deleted_at = NULL
+        WHERE p.part_id = %s
+          AND s.is_deleted = 0
+    """, (part_id,))
+
+    connection.commit()
+    cursor.close()
+
+
+# ==================================================
+# BACKEND TEST
+# ==================================================
 
 if __name__ == "__main__":
-    run_session()
+
+    connection = None
+
+    try:
+
+        connection = connect_to_database()
+
+        create_tables(connection)
+
+        print("Database connected successfully!")
+        print("Tables checked successfully!")
+        print("Soft-delete flags checked successfully!")
+
+    except mysql.connector.Error as error:
+
+        print("MySQL Error:", error)
+
+    finally:
+
+        if connection and connection.is_connected():
+            connection.close()
